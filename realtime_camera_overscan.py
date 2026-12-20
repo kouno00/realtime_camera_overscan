@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Realtime Camera Overscan",
     "author": "Custom Tool",
-    "version": (2, 1, 2),
+    "version": (2, 1, 7),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N-Panel) > Overscan",
-    "description": "Adjusts camera sensor size, shift pivot, render resolution, and tilt-shift camera (quaternion + view_frame + focal length compensation) in real time.",
+    "description": "Adjusts camera sensor size, shift pivot, render resolution, and tilt-shift camera (quaternion rotation + view_frame + focal length compensation, without moving camera location) in real time.",
     "category": "Camera",
 }
 
@@ -190,6 +190,18 @@ def _get_target_camera(scene):
     return None
 
 
+def _ensure_quaternion_mode(cam_obj):
+    """Safely switch camera rotation_mode to QUATERNION without losing its current orientation."""
+    if cam_obj.rotation_mode != 'QUATERNION':
+        if cam_obj.rotation_mode == 'AXIS_ANGLE':
+            axis = cam_obj.rotation_axis_angle[1:4]
+            angle = cam_obj.rotation_axis_angle[0]
+            cam_obj.rotation_quaternion = mathutils.Quaternion(axis, angle)
+        else:
+            cam_obj.rotation_quaternion = cam_obj.rotation_euler.to_quaternion()
+        cam_obj.rotation_mode = 'QUATERNION'
+
+
 def _capture_base_from_scene(scene, cam_obj):
     props = scene.realtime_overscan
     render = scene.render
@@ -287,7 +299,7 @@ def _apply_overscan(scene):
         ov_shift_x = (props.base_shift_x + ax * (eff_scale_x - 1.0)) / eff_scale_x
         ov_shift_y = (props.base_shift_y + (ay / base_aspect) * (eff_scale_y - 1.0)) / eff_scale_x
 
-        # Reset lens & shift to overscan base before tilt-shift calculation (reference logic)
+        # Reset lens & shift to overscan base before Shift Camera calculation
         if cam_data.type == 'PERSP' and not math.isclose(cam_data.lens, props.base_lens, rel_tol=1e-6):
             cam_data.lens = props.base_lens
         cam_data.shift_x = ov_shift_x
@@ -296,12 +308,13 @@ def _apply_overscan(scene):
         tilt_shift_horizontal_radian = float(props.shift_cam_x)
         tilt_shift_vertical_radian = float(props.shift_cam_y)
 
-        # Reference tilt-shift calculation using Quaternion + view_frame() + cos(lens)
+        # Shift Camera calculation: keeps camera location fixed, applies tilt-shift rotation
+        # via delta_rotation_quaternion + view_frame() shift & focal length compensation.
         if (
             not math.isclose(tilt_shift_horizontal_radian, 0.0, abs_tol=1e-7)
             or not math.isclose(tilt_shift_vertical_radian, 0.0, abs_tol=1e-7)
         ):
-            cam_obj.rotation_mode = 'QUATERNION'
+            _ensure_quaternion_mode(cam_obj)
             cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
             bpy.context.view_layer.update()
 
@@ -333,7 +346,8 @@ def _apply_overscan(scene):
             if cam_data.type == 'PERSP':
                 cam_data.lens = max(1.0, props.base_lens * lens_scale)
         else:
-            cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+            if not math.isclose(cam_obj.delta_rotation_quaternion.angle, 0.0, abs_tol=1e-7):
+                cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
 
     finally:
         _IS_UPDATING = False
@@ -504,26 +518,26 @@ class OVERSCAN_PG_settings(PropertyGroup):
         default=False,
         update=_on_link_xy_update,
     )
-    # Shift Camera properties (angle in radians, matching reference tilt-shift implementation)
+    # Shift Camera properties (angle in radians)
     shift_cam_x: FloatProperty(
         name="Shift X",
-        description="Horizontal tilt-shift angle (auto-compensates shift and focal length via quaternion & view_frame)",
+        description="Horizontal tilt-shift angle (rotates camera delta quaternion and compensates shift & focal length without moving camera location)",
         default=0.0,
-        min=-math.radians(45.0),
-        max=math.radians(45.0),
-        soft_min=-math.radians(30.0),
-        soft_max=math.radians(30.0),
+        min=-math.radians(60.0),
+        max=math.radians(60.0),
+        soft_min=-math.radians(60.0),
+        soft_max=math.radians(60.0),
         subtype='ANGLE',
         update=_on_shift_cam_update,
     )
     shift_cam_y: FloatProperty(
         name="Shift Y",
-        description="Vertical tilt-shift angle (auto-compensates shift and focal length via quaternion & view_frame)",
+        description="Vertical tilt-shift angle (rotates camera delta quaternion and compensates shift & focal length without moving camera location)",
         default=0.0,
-        min=-math.radians(45.0),
-        max=math.radians(45.0),
-        soft_min=-math.radians(30.0),
-        soft_max=math.radians(30.0),
+        min=-math.radians(60.0),
+        max=math.radians(60.0),
+        soft_min=-math.radians(60.0),
+        soft_max=math.radians(60.0),
         subtype='ANGLE',
         update=_on_shift_cam_update,
     )
@@ -605,8 +619,30 @@ class OVERSCAN_OT_set_pivot(Operator):
     def execute(self, context):
         scene = context.scene
         props = scene.realtime_overscan
-        if self.pivot in PIVOT_OFFSETS:
-            props.pivot = self.pivot
+        if self.pivot in PIVOT_OFFSETS and props.pivot != self.pivot:
+            old_ax, old_ay = PIVOT_OFFSETS.get(props.pivot, (0.0, 0.0))
+            new_ax, new_ay = PIVOT_OFFSETS[self.pivot]
+
+            base_rx = max(4, props.base_res_x)
+            base_ry = max(4, props.base_res_y)
+            scale_x = max(0.01, props.overscan_x / 100.0)
+            scale_y = max(0.01, props.overscan_y / 100.0)
+            new_rx = max(4, int(round(base_rx * scale_x)))
+            new_ry = max(4, int(round(base_ry * scale_y)))
+            eff_scale_x = new_rx / float(base_rx)
+            eff_scale_y = new_ry / float(base_ry)
+            base_aspect = base_rx / float(base_ry)
+
+            global _IS_UPDATING
+            _IS_UPDATING = True
+            try:
+                props.base_shift_x = props.base_shift_x + (old_ax - new_ax) * (eff_scale_x - 1.0)
+                props.base_shift_y = props.base_shift_y + ((old_ay - new_ay) / base_aspect) * (eff_scale_y - 1.0)
+                props.pivot = self.pivot
+            finally:
+                _IS_UPDATING = False
+
+            _apply_overscan(scene)
         return {'FINISHED'}
 
 
@@ -626,7 +662,7 @@ class OVERSCAN_OT_shift_h_auto(Operator):
         if cam_obj is None:
             return {'CANCELLED'}
         props = scene.realtime_overscan
-        cam_obj.rotation_mode = 'QUATERNION'
+        _ensure_quaternion_mode(cam_obj)
         cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
         context.view_layer.update()
         matrix = cam_obj.matrix_world.to_3x3()
@@ -650,7 +686,7 @@ class OVERSCAN_OT_shift_v_auto(Operator):
         if cam_obj is None:
             return {'CANCELLED'}
         props = scene.realtime_overscan
-        cam_obj.rotation_mode = 'QUATERNION'
+        _ensure_quaternion_mode(cam_obj)
         cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
         context.view_layer.update()
         matrix = cam_obj.matrix_world.to_3x3()
@@ -927,7 +963,7 @@ class OVERSCAN_PT_main_panel(Panel):
 
         btn_col.operator("overscan.reset", icon='LOOP_BACK')
 
-        # Shift Camera Section (reference tilt-shift calculation)
+        # Shift Camera Section
         sc_box = layout.box()
         sc_box.label(text="Shift Camera", icon='CON_CAMERASOLVER')
         sc_col = sc_box.column(align=True)
