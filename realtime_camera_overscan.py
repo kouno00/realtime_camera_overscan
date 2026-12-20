@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Realtime Camera Overscan",
     "author": "Custom Tool",
-    "version": (2, 1, 7),
+    "version": (2, 1, 9),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N-Panel) > Overscan",
-    "description": "Adjusts camera sensor size, shift pivot, render resolution, and tilt-shift camera (quaternion rotation + view_frame + focal length compensation, without moving camera location) in real time.",
+    "description": "Adjusts camera sensor size, shift pivot, render resolution, and tilt-shift camera (XYZ Euler rotation + view_frame + focal length compensation, without moving camera location) in real time.",
     "category": "Camera",
 }
 
@@ -190,16 +190,31 @@ def _get_target_camera(scene):
     return None
 
 
-def _ensure_quaternion_mode(cam_obj):
-    """Safely switch camera rotation_mode to QUATERNION without losing its current orientation."""
-    if cam_obj.rotation_mode != 'QUATERNION':
-        if cam_obj.rotation_mode == 'AXIS_ANGLE':
+def _ensure_xyz_euler_mode(cam_obj):
+    """Safely switch camera rotation_mode to XYZ Euler without losing its current orientation."""
+    if cam_obj.rotation_mode != 'XYZ':
+        if cam_obj.rotation_mode == 'QUATERNION':
+            cam_obj.rotation_euler = cam_obj.rotation_quaternion.to_euler('XYZ')
+        elif cam_obj.rotation_mode == 'AXIS_ANGLE':
             axis = cam_obj.rotation_axis_angle[1:4]
             angle = cam_obj.rotation_axis_angle[0]
-            cam_obj.rotation_quaternion = mathutils.Quaternion(axis, angle)
+            cam_obj.rotation_euler = mathutils.Quaternion(axis, angle).to_euler('XYZ')
         else:
-            cam_obj.rotation_quaternion = cam_obj.rotation_euler.to_quaternion()
-        cam_obj.rotation_mode = 'QUATERNION'
+            cam_obj.rotation_euler = cam_obj.rotation_euler.to_matrix().to_euler('XYZ')
+        cam_obj.rotation_mode = 'XYZ'
+
+
+def _reset_delta_euler(cam_obj):
+    """Ensure delta_rotation_euler is zeroed in XYZ Euler space."""
+    if cam_obj.rotation_mode != 'XYZ':
+        _ensure_xyz_euler_mode(cam_obj)
+    delta = cam_obj.delta_rotation_euler
+    if (
+        not math.isclose(delta.x, 0.0, abs_tol=1e-7)
+        or not math.isclose(delta.y, 0.0, abs_tol=1e-7)
+        or not math.isclose(delta.z, 0.0, abs_tol=1e-7)
+    ):
+        cam_obj.delta_rotation_euler = mathutils.Euler((0.0, 0.0, 0.0), 'XYZ')
 
 
 def _capture_base_from_scene(scene, cam_obj):
@@ -234,6 +249,8 @@ def _apply_overscan(scene):
 
     _IS_UPDATING = True
     try:
+        _ensure_xyz_euler_mode(cam_obj)
+
         if not props.has_base:
             _capture_base_from_scene(scene, cam_obj)
 
@@ -309,19 +326,24 @@ def _apply_overscan(scene):
         tilt_shift_vertical_radian = float(props.shift_cam_y)
 
         # Shift Camera calculation: keeps camera location fixed, applies tilt-shift rotation
-        # via delta_rotation_quaternion + view_frame() shift & focal length compensation.
+        # purely via XYZ Euler delta_rotation_euler + view_frame() shift & focal length compensation.
         if (
             not math.isclose(tilt_shift_horizontal_radian, 0.0, abs_tol=1e-7)
             or not math.isclose(tilt_shift_vertical_radian, 0.0, abs_tol=1e-7)
         ):
-            _ensure_quaternion_mode(cam_obj)
-            cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+            _reset_delta_euler(cam_obj)
             bpy.context.view_layer.update()
 
-            matrix = cam_obj.matrix_local.inverted()
-            vertical_q = mathutils.Quaternion(matrix[0].xyz.normalized(), tilt_shift_vertical_radian)
-            horizontal_q = mathutils.Quaternion(matrix[1].xyz.normalized(), tilt_shift_horizontal_radian)
-            cam_obj.delta_rotation_quaternion = vertical_q @ horizontal_q
+            base_euler = cam_obj.rotation_euler.copy()
+            base_mat_inv = base_euler.to_matrix().to_4x4().inverted()
+
+            # Compute local-axis tilt-shift rotation matrices and compose in XYZ Euler space.
+            v_axis = base_mat_inv[0].xyz.normalized()
+            h_axis = base_mat_inv[1].xyz.normalized()
+            v_euler = mathutils.Matrix.Rotation(tilt_shift_vertical_radian, 3, v_axis).to_euler('XYZ')
+            h_euler = mathutils.Matrix.Rotation(tilt_shift_horizontal_radian, 3, h_axis).to_euler('XYZ')
+            combined_delta_mat = v_euler.to_matrix() @ h_euler.to_matrix()
+            cam_obj.delta_rotation_euler = combined_delta_mat.to_euler('XYZ')
 
             bpy.context.view_layer.update()
 
@@ -346,8 +368,7 @@ def _apply_overscan(scene):
             if cam_data.type == 'PERSP':
                 cam_data.lens = max(1.0, props.base_lens * lens_scale)
         else:
-            if not math.isclose(cam_obj.delta_rotation_quaternion.angle, 0.0, abs_tol=1e-7):
-                cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+            _reset_delta_euler(cam_obj)
 
     finally:
         _IS_UPDATING = False
@@ -359,8 +380,10 @@ def _on_enabled_update(self, context):
         return
     cam_obj = _get_target_camera(scene)
     if self.enabled:
-        if cam_obj is not None and not self.has_base:
-            _capture_base_from_scene(scene, cam_obj)
+        if cam_obj is not None:
+            _ensure_xyz_euler_mode(cam_obj)
+            if not self.has_base:
+                _capture_base_from_scene(scene, cam_obj)
         _apply_overscan(scene)
 
 
@@ -466,7 +489,7 @@ class OVERSCAN_PG_settings(PropertyGroup):
     enabled: BoolProperty(
         name="Enable Realtime Overscan",
         description="Automatically update camera sensor, shift, and render resolution when overscan changes",
-        default=True,
+        default=False,
         update=_on_enabled_update,
     )
     pivot: EnumProperty(
@@ -521,7 +544,7 @@ class OVERSCAN_PG_settings(PropertyGroup):
     # Shift Camera properties (angle in radians)
     shift_cam_x: FloatProperty(
         name="Shift X",
-        description="Horizontal tilt-shift angle (rotates camera delta quaternion and compensates shift & focal length without moving camera location)",
+        description="Horizontal tilt-shift angle (rotates camera XYZ Euler delta rotation and compensates shift & focal length without moving camera location)",
         default=0.0,
         min=-math.radians(60.0),
         max=math.radians(60.0),
@@ -532,7 +555,7 @@ class OVERSCAN_PG_settings(PropertyGroup):
     )
     shift_cam_y: FloatProperty(
         name="Shift Y",
-        description="Vertical tilt-shift angle (rotates camera delta quaternion and compensates shift & focal length without moving camera location)",
+        description="Vertical tilt-shift angle (rotates camera XYZ Euler delta rotation and compensates shift & focal length without moving camera location)",
         default=0.0,
         min=-math.radians(60.0),
         max=math.radians(60.0),
@@ -662,10 +685,10 @@ class OVERSCAN_OT_shift_h_auto(Operator):
         if cam_obj is None:
             return {'CANCELLED'}
         props = scene.realtime_overscan
-        _ensure_quaternion_mode(cam_obj)
-        cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+        _ensure_xyz_euler_mode(cam_obj)
+        _reset_delta_euler(cam_obj)
         context.view_layer.update()
-        matrix = cam_obj.matrix_world.to_3x3()
+        matrix = cam_obj.rotation_euler.to_matrix()
         props.shift_cam_x = math.asin(matrix[0].xz.normalized().cross(mathutils.Vector((1.0, 0.0))))
         return {'FINISHED'}
 
@@ -686,10 +709,10 @@ class OVERSCAN_OT_shift_v_auto(Operator):
         if cam_obj is None:
             return {'CANCELLED'}
         props = scene.realtime_overscan
-        _ensure_quaternion_mode(cam_obj)
-        cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+        _ensure_xyz_euler_mode(cam_obj)
+        _reset_delta_euler(cam_obj)
         context.view_layer.update()
-        matrix = cam_obj.matrix_world.to_3x3()
+        matrix = cam_obj.rotation_euler.to_matrix()
         props.shift_cam_y = math.asin(matrix[2].yz.normalized().cross(mathutils.Vector((-1.0, 0.0))))
         return {'FINISHED'}
 
