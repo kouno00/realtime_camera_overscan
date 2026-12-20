@@ -1,24 +1,26 @@
 bl_info = {
     "name": "Realtime Camera Overscan",
     "author": "Custom Tool",
-    "version": (1, 8, 0),
+    "version": (2, 1, 2),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N-Panel) > Overscan",
-    "description": "Adjusts camera sensor size, shift pivot, and render resolution by horizontal/vertical percentage in real time.",
+    "description": "Adjusts camera sensor size, shift pivot, render resolution, and tilt-shift camera (quaternion + view_frame + focal length compensation) in real time.",
     "category": "Camera",
 }
 
 import math
 import bpy
+import mathutils
 from bpy.props import (
     BoolProperty,
     EnumProperty,
     FloatProperty,
+    FloatVectorProperty,
     IntProperty,
     PointerProperty,
     StringProperty,
 )
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup
 
 
 translations_dict = {
@@ -53,6 +55,19 @@ translations_dict = {
         ("*", "Bottom-Left"): "左下",
         ("*", "Bottom-Center"): "下中央",
         ("*", "Bottom-Right"): "右下",
+        ("*", "Apply Button Color"): "Applyボタンの色",
+        ("*", "Use Custom Apply Color"): "カスタムApply色を使用",
+        ("*", "Apply Color"): "Apply色",
+        ("*", "Reset Color"): "色をリセット",
+        # Shift Camera translations
+        ("*", "Shift Camera"): "シフトカメラ",
+        ("*", "Shift X"): "シフト X",
+        ("*", "Shift Y"): "シフト Y",
+        ("*", "Auto H"): "水平自動",
+        ("*", "Auto V"): "垂直自動",
+        ("*", "Reset Shift"): "シフトをリセット",
+        ("*", "Shift reset to 0."): "シフト量を0にリセットしました。",
+        ("*", "Base Focal Length"): "基準焦点距離",
     }
 }
 
@@ -89,9 +104,9 @@ PIVOT_DISPLAY_NAMES = {
     'BOT_RIGHT': ("右下", "Bottom-Right"),
 }
 
-
+DEFAULT_APPLY_COLOR = (0.35, 0.35, 0.35)  # Standard Blender-like light gray
 _IS_UPDATING = False
-_SAVED_THEME_STATE = None
+_ORIGINAL_ALERT_COLOR = None
 
 
 def _is_japanese_ui(context=None):
@@ -108,6 +123,62 @@ def _is_japanese_ui(context=None):
     except Exception:
         pass
     return False
+
+
+def _get_addon_prefs(context=None):
+    try:
+        ctx = context or bpy.context
+        addon = ctx.preferences.addons.get(__name__)
+        if addon is not None:
+            return addon.preferences
+    except Exception:
+        pass
+    return None
+
+
+def _apply_theme_alert_color(context=None):
+    """Apply the user-selected custom color to Blender's Theme Alert color when enabled."""
+    global _ORIGINAL_ALERT_COLOR
+    try:
+        ctx = context or bpy.context
+        prefs = _get_addon_prefs(ctx)
+        ui_state = ctx.preferences.themes[0].user_interface.wcol_state
+        if _ORIGINAL_ALERT_COLOR is None:
+            _ORIGINAL_ALERT_COLOR = tuple(ui_state.inner_alert)
+
+        if prefs is not None and prefs.use_custom_apply_color:
+            col = prefs.apply_button_color
+            ui_state.inner_alert = (col[0], col[1], col[2])
+        elif _ORIGINAL_ALERT_COLOR is not None:
+            ui_state.inner_alert = _ORIGINAL_ALERT_COLOR
+    except Exception:
+        pass
+
+
+def _restore_theme_alert_color(context=None):
+    """Restore Blender's original Alert color when the add-on is disabled/unregistered."""
+    global _ORIGINAL_ALERT_COLOR
+    if _ORIGINAL_ALERT_COLOR is None:
+        return
+    try:
+        ctx = context or bpy.context
+        ui_state = ctx.preferences.themes[0].user_interface.wcol_state
+        ui_state.inner_alert = _ORIGINAL_ALERT_COLOR
+    except Exception:
+        pass
+    finally:
+        _ORIGINAL_ALERT_COLOR = None
+
+
+def _on_apply_color_update(self, context):
+    _apply_theme_alert_color(context)
+    try:
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+    except Exception:
+        pass
 
 
 def _get_target_camera(scene):
@@ -132,6 +203,7 @@ def _capture_base_from_scene(scene, cam_obj):
     props.base_ortho_scale = max(0.0001, float(cam_data.ortho_scale))
     props.base_shift_x = float(cam_data.shift_x)
     props.base_shift_y = float(cam_data.shift_y)
+    props.base_lens = max(1.0, float(cam_data.lens))
     props.has_base = True
 
 
@@ -210,14 +282,58 @@ def _apply_overscan(scene):
         if not math.isclose(cam_data.ortho_scale, new_ortho_w, rel_tol=1e-6):
             cam_data.ortho_scale = new_ortho_w
 
+        # Base Overscan shift
         ax, ay = PIVOT_OFFSETS.get(props.pivot, (0.0, 0.0))
-        new_shift_x = (props.base_shift_x + ax * (eff_scale_x - 1.0)) / eff_scale_x
-        new_shift_y = (props.base_shift_y + (ay / base_aspect) * (eff_scale_y - 1.0)) / eff_scale_x
+        ov_shift_x = (props.base_shift_x + ax * (eff_scale_x - 1.0)) / eff_scale_x
+        ov_shift_y = (props.base_shift_y + (ay / base_aspect) * (eff_scale_y - 1.0)) / eff_scale_x
 
-        if not math.isclose(cam_data.shift_x, new_shift_x, rel_tol=1e-6, abs_tol=1e-7):
-            cam_data.shift_x = new_shift_x
-        if not math.isclose(cam_data.shift_y, new_shift_y, rel_tol=1e-6, abs_tol=1e-7):
-            cam_data.shift_y = new_shift_y
+        # Reset lens & shift to overscan base before tilt-shift calculation (reference logic)
+        if cam_data.type == 'PERSP' and not math.isclose(cam_data.lens, props.base_lens, rel_tol=1e-6):
+            cam_data.lens = props.base_lens
+        cam_data.shift_x = ov_shift_x
+        cam_data.shift_y = ov_shift_y
+
+        tilt_shift_horizontal_radian = float(props.shift_cam_x)
+        tilt_shift_vertical_radian = float(props.shift_cam_y)
+
+        # Reference tilt-shift calculation using Quaternion + view_frame() + cos(lens)
+        if (
+            not math.isclose(tilt_shift_horizontal_radian, 0.0, abs_tol=1e-7)
+            or not math.isclose(tilt_shift_vertical_radian, 0.0, abs_tol=1e-7)
+        ):
+            cam_obj.rotation_mode = 'QUATERNION'
+            cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+            bpy.context.view_layer.update()
+
+            matrix = cam_obj.matrix_local.inverted()
+            vertical_q = mathutils.Quaternion(matrix[0].xyz.normalized(), tilt_shift_vertical_radian)
+            horizontal_q = mathutils.Quaternion(matrix[1].xyz.normalized(), tilt_shift_horizontal_radian)
+            cam_obj.delta_rotation_quaternion = vertical_q @ horizontal_q
+
+            bpy.context.view_layer.update()
+
+            center = mathutils.Vector((0.0, 0.0, 0.0))
+            for t in cam_data.view_frame(scene=scene):
+                center += t
+            center /= 4.0
+            d = center.length
+
+            cam_data.shift_y = (
+                ov_shift_y
+                + math.sin(-tilt_shift_vertical_radian) * d
+                + ov_shift_x * math.sin(tilt_shift_vertical_radian) * 0.1
+            )
+            cam_data.shift_x = (
+                ov_shift_x
+                + math.sin(tilt_shift_horizontal_radian) * d
+                + ov_shift_y * math.sin(tilt_shift_horizontal_radian) * 0.1
+            )
+
+            lens_scale = math.cos(-tilt_shift_vertical_radian - tilt_shift_horizontal_radian)
+            if cam_data.type == 'PERSP':
+                cam_data.lens = max(1.0, props.base_lens * lens_scale)
+        else:
+            cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
 
     finally:
         _IS_UPDATING = False
@@ -281,6 +397,57 @@ def _on_base_param_update(self, context):
     _apply_overscan(scene)
 
 
+def _on_shift_cam_update(self, context):
+    scene = context.scene if context else bpy.context.scene
+    _apply_overscan(scene)
+
+
+class OVERSCAN_AddonPreferences(AddonPreferences):
+    bl_idname = __name__
+
+    use_custom_apply_color: BoolProperty(
+        name="Use Custom Apply Color",
+        description="Apply the selected color below to the Apply button (off = standard light gray button color)",
+        default=False,
+        update=_on_apply_color_update,
+    )
+    apply_button_color: FloatVectorProperty(
+        name="Apply Color",
+        description="Choose any color for the Apply button (note: updates Blender's Alert UI color when enabled)",
+        subtype='COLOR',
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=DEFAULT_APPLY_COLOR,
+        update=_on_apply_color_update,
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        box = layout.box()
+        box.label(text="Apply Button Color", icon='COLOR')
+        row = box.row(align=True)
+        row.prop(self, "use_custom_apply_color")
+        if self.use_custom_apply_color:
+            col_row = box.row(align=True)
+            col_row.prop(self, "apply_button_color", text="Apply Color")
+            col_row.operator("overscan.reset_apply_color", text="", icon='LOOP_BACK')
+
+
+class OVERSCAN_OT_reset_apply_color(Operator):
+    bl_idname = "overscan.reset_apply_color"
+    bl_label = "Reset Color"
+    bl_description = "Reset Apply button color back to default light gray"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        prefs = _get_addon_prefs(context)
+        if prefs is not None:
+            prefs.apply_button_color = DEFAULT_APPLY_COLOR
+            _on_apply_color_update(prefs, context)
+        return {'FINISHED'}
+
+
 class OVERSCAN_PG_settings(PropertyGroup):
     enabled: BoolProperty(
         name="Enable Realtime Overscan",
@@ -337,6 +504,29 @@ class OVERSCAN_PG_settings(PropertyGroup):
         default=False,
         update=_on_link_xy_update,
     )
+    # Shift Camera properties (angle in radians, matching reference tilt-shift implementation)
+    shift_cam_x: FloatProperty(
+        name="Shift X",
+        description="Horizontal tilt-shift angle (auto-compensates shift and focal length via quaternion & view_frame)",
+        default=0.0,
+        min=-math.radians(45.0),
+        max=math.radians(45.0),
+        soft_min=-math.radians(30.0),
+        soft_max=math.radians(30.0),
+        subtype='ANGLE',
+        update=_on_shift_cam_update,
+    )
+    shift_cam_y: FloatProperty(
+        name="Shift Y",
+        description="Vertical tilt-shift angle (auto-compensates shift and focal length via quaternion & view_frame)",
+        default=0.0,
+        min=-math.radians(45.0),
+        max=math.radians(45.0),
+        soft_min=-math.radians(30.0),
+        soft_max=math.radians(30.0),
+        subtype='ANGLE',
+        update=_on_shift_cam_update,
+    )
     has_base: BoolProperty(
         name="Has Base Settings",
         default=False,
@@ -391,6 +581,14 @@ class OVERSCAN_PG_settings(PropertyGroup):
         default=0.0,
         update=_on_base_param_update,
     )
+    base_lens: FloatProperty(
+        name="Base Focal Length",
+        default=50.0,
+        min=1.0,
+        max=5000.0,
+        unit='CAMERA',
+        update=_on_base_param_update,
+    )
 
 
 class OVERSCAN_OT_set_pivot(Operator):
@@ -412,10 +610,58 @@ class OVERSCAN_OT_set_pivot(Operator):
         return {'FINISHED'}
 
 
+class OVERSCAN_OT_shift_h_auto(Operator):
+    bl_idname = "overscan.shift_h_auto"
+    bl_label = "Auto H"
+    bl_description = "Tilt Shift Horizontal Auto Detection"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _get_target_camera(context.scene) is not None
+
+    def execute(self, context):
+        scene = context.scene
+        cam_obj = _get_target_camera(scene)
+        if cam_obj is None:
+            return {'CANCELLED'}
+        props = scene.realtime_overscan
+        cam_obj.rotation_mode = 'QUATERNION'
+        cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+        context.view_layer.update()
+        matrix = cam_obj.matrix_world.to_3x3()
+        props.shift_cam_x = math.asin(matrix[0].xz.normalized().cross(mathutils.Vector((1.0, 0.0))))
+        return {'FINISHED'}
+
+
+class OVERSCAN_OT_shift_v_auto(Operator):
+    bl_idname = "overscan.shift_v_auto"
+    bl_label = "Auto V"
+    bl_description = "Tilt Shift Vertical Auto Detection"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _get_target_camera(context.scene) is not None
+
+    def execute(self, context):
+        scene = context.scene
+        cam_obj = _get_target_camera(scene)
+        if cam_obj is None:
+            return {'CANCELLED'}
+        props = scene.realtime_overscan
+        cam_obj.rotation_mode = 'QUATERNION'
+        cam_obj.delta_rotation_quaternion = mathutils.Quaternion()
+        context.view_layer.update()
+        matrix = cam_obj.matrix_world.to_3x3()
+        props.shift_cam_y = math.asin(matrix[2].yz.normalized().cross(mathutils.Vector((-1.0, 0.0))))
+        return {'FINISHED'}
+
+
 class OVERSCAN_OT_capture_base(Operator):
     bl_idname = "overscan.capture_base"
     bl_label = "Capture Current as Base (100%)"
-    bl_description = "Store current active camera sensor, shift, and scene render resolution as 100% base"
+    bl_description = "Store current active camera sensor, focal length, shift, and scene render resolution as 100% base"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -436,6 +682,8 @@ class OVERSCAN_OT_capture_base(Operator):
             props = scene.realtime_overscan
             props.overscan_x = 100.0
             props.overscan_y = 100.0
+            props.shift_cam_x = 0.0
+            props.shift_cam_y = 0.0
         finally:
             _IS_UPDATING = False
 
@@ -446,7 +694,7 @@ class OVERSCAN_OT_capture_base(Operator):
 class OVERSCAN_OT_apply_now(Operator):
     bl_idname = "overscan.apply_now"
     bl_label = "Apply"
-    bl_description = "Commit current camera framing and resolution as the new 100% base and reset panel parameters"
+    bl_description = "Commit current overscan resolution and sensor as the new 100% base without modifying Shift Camera values"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -454,7 +702,6 @@ class OVERSCAN_OT_apply_now(Operator):
         return _get_target_camera(context.scene) is not None
 
     def invoke(self, context, event):
-        # Wide confirmation dialog so the full English/Japanese prompt fits cleanly on a single line
         width = 480 if _is_japanese_ui(context) else 520
         return context.window_manager.invoke_props_dialog(self, width=width)
 
@@ -494,7 +741,34 @@ class OVERSCAN_OT_apply_now(Operator):
 
         _IS_UPDATING = True
         try:
-            _capture_base_from_scene(scene, cam_obj)
+            # Compute current overscan-only shift (excluding Shift Camera offset)
+            # so Shift Camera values (shift_cam_x, shift_cam_y, base_lens) remain untouched.
+            base_rx = max(4, props.base_res_x)
+            base_ry = max(4, props.base_res_y)
+            scale_x = max(0.01, props.overscan_x / 100.0)
+            scale_y = max(0.01, props.overscan_y / 100.0)
+            new_rx = max(4, int(round(base_rx * scale_x)))
+            new_ry = max(4, int(round(base_ry * scale_y)))
+            eff_scale_x = new_rx / float(base_rx)
+            eff_scale_y = new_ry / float(base_ry)
+            base_aspect = base_rx / float(base_ry)
+            ax, ay = PIVOT_OFFSETS.get(props.pivot, (0.0, 0.0))
+            ov_shift_x = (props.base_shift_x + ax * (eff_scale_x - 1.0)) / eff_scale_x
+            ov_shift_y = (props.base_shift_y + (ay / base_aspect) * (eff_scale_y - 1.0)) / eff_scale_x
+
+            render = scene.render
+            cam_data = cam_obj.data
+            props.base_res_x = max(4, int(render.resolution_x))
+            props.base_res_y = max(4, int(render.resolution_y))
+            props.base_sensor_width = max(0.001, float(cam_data.sensor_width))
+            props.base_sensor_height = max(0.001, float(cam_data.sensor_height))
+            props.base_sensor_fit = cam_data.sensor_fit
+            props.base_ortho_scale = max(0.0001, float(cam_data.ortho_scale))
+            props.base_shift_x = ov_shift_x
+            props.base_shift_y = ov_shift_y
+            # Intentionally preserve props.base_lens, props.shift_cam_x, and props.shift_cam_y
+            props.has_base = True
+
             props.overscan_x = 100.0
             props.overscan_y = 100.0
             props.pivot = 'CENTER'
@@ -503,7 +777,39 @@ class OVERSCAN_OT_apply_now(Operator):
         finally:
             _IS_UPDATING = False
 
+        _apply_overscan(scene)
         self.report({'INFO'}, "Overscan applied as new 100% base and parameters reset.")
+        return {'FINISHED'}
+
+
+class OVERSCAN_OT_reset_shift_cam(Operator):
+    bl_idname = "overscan.reset_shift_cam"
+    bl_label = "Reset Shift"
+    bl_description = "Reset Shift Camera X and Y amounts back to 0"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _get_target_camera(context.scene) is not None
+
+    def execute(self, context):
+        scene = context.scene
+        cam_obj = _get_target_camera(scene)
+        if cam_obj is None:
+            self.report({'WARNING'}, "No active camera in scene.")
+            return {'CANCELLED'}
+
+        props = scene.realtime_overscan
+        global _IS_UPDATING
+        _IS_UPDATING = True
+        try:
+            props.shift_cam_x = 0.0
+            props.shift_cam_y = 0.0
+        finally:
+            _IS_UPDATING = False
+
+        _apply_overscan(scene)
+        self.report({'INFO'}, "Shift reset to 0.")
         return {'FINISHED'}
 
 
@@ -541,61 +847,6 @@ class OVERSCAN_OT_reset(Operator):
         return {'FINISHED'}
 
 
-def _set_apply_button_theme_color(context):
-    """Set high-contrast warm amber/orange colors for the Apply button."""
-    global _SAVED_THEME_STATE
-    try:
-        theme = context.preferences.themes[0]
-        wcol = theme.user_interface.wcol_tool
-        if _SAVED_THEME_STATE is None:
-            _SAVED_THEME_STATE = {
-                "inner": tuple(wcol.inner),
-                "inner_sel": tuple(wcol.inner_sel),
-                "outline": tuple(wcol.outline),
-                "outline_sel": tuple(wcol.outline_sel),
-                "text": tuple(wcol.text),
-                "text_sel": tuple(wcol.text_sel),
-                "shaded": bool(wcol.shaded),
-                "shadetop": int(wcol.shadetop),
-                "shadedown": int(wcol.shadedown),
-            }
-        # High-visibility warm burnt-orange/amber button fill with bright hover highlight and crisp white text
-        wcol.inner = (0.58, 0.24, 0.04, 1.0)
-        wcol.inner_sel = (0.76, 0.34, 0.07, 1.0)
-        wcol.outline = (0.95, 0.52, 0.16, 1.0)
-        wcol.outline_sel = (1.0, 0.72, 0.32, 1.0)
-        wcol.text = (1.0, 1.0, 1.0, 1.0)
-        wcol.text_sel = (1.0, 1.0, 0.92, 1.0)
-        wcol.shaded = True
-        wcol.shadetop = 18
-        wcol.shadedown = -18
-    except Exception:
-        pass
-
-
-def _restore_apply_button_theme_color(context):
-    """Restore original Tool button theme colors."""
-    global _SAVED_THEME_STATE
-    if _SAVED_THEME_STATE is None:
-        return
-    try:
-        theme = context.preferences.themes[0]
-        wcol = theme.user_interface.wcol_tool
-        wcol.inner = _SAVED_THEME_STATE["inner"]
-        wcol.inner_sel = _SAVED_THEME_STATE["inner_sel"]
-        wcol.outline = _SAVED_THEME_STATE["outline"]
-        wcol.outline_sel = _SAVED_THEME_STATE["outline_sel"]
-        wcol.text = _SAVED_THEME_STATE["text"]
-        wcol.text_sel = _SAVED_THEME_STATE["text_sel"]
-        wcol.shaded = _SAVED_THEME_STATE["shaded"]
-        wcol.shadetop = _SAVED_THEME_STATE["shadetop"]
-        wcol.shadedown = _SAVED_THEME_STATE["shadedown"]
-    except Exception:
-        pass
-    finally:
-        _SAVED_THEME_STATE = None
-
-
 class OVERSCAN_PT_main_panel(Panel):
     bl_label = "Realtime Camera Overscan"
     bl_idname = "OVERSCAN_PT_main_panel"
@@ -629,6 +880,7 @@ class OVERSCAN_PT_main_panel(Panel):
         layout = self.layout
         scene = context.scene
         props = scene.realtime_overscan
+        prefs = _get_addon_prefs(context)
         cam_obj = _get_target_camera(scene)
 
         # Header / Active Camera Status
@@ -666,16 +918,31 @@ class OVERSCAN_PT_main_panel(Panel):
 
         btn_col = ov_box.column(align=True)
 
-        # Apply button: double vertical height (scale_y = 2.0) and high-contrast warm amber theme
+        # Apply button: double vertical height (scale_y = 2.0)
+        # Defaults to standard light gray; uses custom color only when enabled in Add-on Preferences.
         apply_row = btn_col.row(align=True)
         apply_row.scale_y = 2.0
-        _set_apply_button_theme_color(context)
-        try:
-            apply_row.operator("overscan.apply_now", icon='CHECKMARK')
-        finally:
-            _restore_apply_button_theme_color(context)
+        apply_row.alert = bool(prefs is not None and prefs.use_custom_apply_color)
+        apply_row.operator("overscan.apply_now", icon='CHECKMARK', depress=False)
 
         btn_col.operator("overscan.reset", icon='LOOP_BACK')
+
+        # Shift Camera Section (reference tilt-shift calculation)
+        sc_box = layout.box()
+        sc_box.label(text="Shift Camera", icon='CON_CAMERASOLVER')
+        sc_col = sc_box.column(align=True)
+        sc_col.enabled = props.enabled
+
+        row_x = sc_col.row(align=True)
+        row_x.prop(props, "shift_cam_x", text="Shift X")
+        row_x.operator("overscan.shift_h_auto", text="Auto H")
+
+        row_y = sc_col.row(align=True)
+        row_y.prop(props, "shift_cam_y", text="Shift Y")
+        row_y.operator("overscan.shift_v_auto", text="Auto V")
+
+        sc_btn_col = sc_box.column(align=True)
+        sc_btn_col.operator("overscan.reset_shift_cam", icon='LOOP_BACK')
 
         # Base Settings (100% Reference)
         base_box = layout.box()
@@ -691,6 +958,7 @@ class OVERSCAN_PT_main_panel(Panel):
         res_col.prop(props, "base_res_y", text="Y")
 
         sub.prop(props, "base_sensor_width", text="Base Sensor")
+        sub.prop(props, "base_lens", text="Base Focal Length")
 
         # Live Output Preview
         prev_box = layout.box()
@@ -702,15 +970,21 @@ class OVERSCAN_PT_main_panel(Panel):
         if cam_data.type == 'ORTHO':
             info_col.label(text=f"Ortho Scale: {cam_data.ortho_scale:.3f}")
         else:
+            info_col.label(text=f"Focal Length: {cam_data.lens:.2f} mm")
             info_col.label(text=f"Sensor Width: {cam_data.sensor_width:.2f} mm")
         info_col.label(text=f"Shift: X {cam_data.shift_x:.4f} / Y {cam_data.shift_y:.4f}")
 
 
 classes = (
+    OVERSCAN_AddonPreferences,
+    OVERSCAN_OT_reset_apply_color,
     OVERSCAN_PG_settings,
     OVERSCAN_OT_set_pivot,
+    OVERSCAN_OT_shift_h_auto,
+    OVERSCAN_OT_shift_v_auto,
     OVERSCAN_OT_capture_base,
     OVERSCAN_OT_apply_now,
+    OVERSCAN_OT_reset_shift_cam,
     OVERSCAN_OT_reset,
     OVERSCAN_PT_main_panel,
 )
@@ -721,10 +995,11 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.realtime_overscan = PointerProperty(type=OVERSCAN_PG_settings)
+    _apply_theme_alert_color(bpy.context)
 
 
 def unregister():
-    _restore_apply_button_theme_color(bpy.context)
+    _restore_theme_alert_color(bpy.context)
     if hasattr(bpy.types.Scene, "realtime_overscan"):
         del bpy.types.Scene.realtime_overscan
     for cls in reversed(classes):
